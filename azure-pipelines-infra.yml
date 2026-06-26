@@ -1,0 +1,259 @@
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - bicep/*
+      - terraform/*
+
+pr:
+  paths:
+    include:
+      - bicep/*
+      - terraform/*
+
+variables:
+  - name: azureSubscription
+    value: 'YOUR_SERVICE_CONNECTION'
+  - name: subscriptionId
+    value: 'YOUR_SUBSCRIPTION_ID'
+  - name: resourceGroupName
+    value: 'rg-petclinic-migration'
+  - name: location
+    value: 'eastus'
+  - name: environment
+    value: 'dev'
+  - name: tfStorageAccount
+    value: 'tfstate$(environment)'
+  - name: tfStateContainer
+    value: 'tfstate'
+
+stages:
+  - stage: ValidateBicep
+    displayName: Validate Bicep Templates
+    jobs:
+      - job: BicepValidation
+        displayName: Bicep Build and Validation
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+
+          - task: AzureCLI@2
+            displayName: Validate Bicep template
+            inputs:
+              azureSubscription: '$(azureSubscription)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                az bicep build --file $(Build.SourcesDirectory)/bicep/main.bicep
+                echo "Bicep build completed successfully"
+
+          - task: AzureCLI@2
+            displayName: Run Bicep linting
+            inputs:
+              azureSubscription: '$(azureSubscription)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "Linting Bicep files..."
+                find $(Build.SourcesDirectory)/bicep -name '*.bicep' -exec az bicep build --file {} \;
+
+  - stage: PlanTerraform
+    displayName: Terraform Plan
+    dependsOn: ValidateBicep
+    jobs:
+      - job: TerraformPlan
+        displayName: Plan Infrastructure Changes
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+
+          - task: TerraformInstaller@0
+            displayName: Install Terraform
+            inputs:
+              terraformVersion: '1.5.0'
+
+          - task: AzureCLI@2
+            displayName: Create Terraform State Storage
+            inputs:
+              azureSubscription: '$(azureSubscription)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                # Check if storage account exists, create if needed
+                if ! az storage account show --name $(tfStorageAccount) --resource-group $(resourceGroupName) 2>/dev/null; then
+                  echo "Creating storage account for Terraform state"
+                  az storage account create \
+                    --resource-group $(resourceGroupName) \
+                    --name $(tfStorageAccount) \
+                    --sku Standard_LRS
+                fi
+                
+                # Create container for state
+                az storage container create \
+                  --account-name $(tfStorageAccount) \
+                  --name $(tfStateContainer) \
+                  --auth-mode login || true
+
+          - script: |
+              cd $(Build.SourcesDirectory)/terraform
+              terraform init \
+                -backend-config="storage_account_name=$(tfStorageAccount)" \
+                -backend-config="container_name=$(tfStateContainer)" \
+                -backend-config="key=petclinic-$(environment).tfstate" \
+                -backend-config="resource_group_name=$(resourceGroupName)"
+            displayName: Terraform Init
+
+          - script: |
+              cd $(Build.SourcesDirectory)/terraform
+              terraform plan \
+                -var-file=terraform.tfvars \
+                -var environment=$(environment) \
+                -var location=$(location) \
+                -out=tfplan
+            displayName: Terraform Plan
+
+          - task: PublishBuildArtifacts@1
+            displayName: Publish Terraform Plan
+            inputs:
+              pathToPublish: '$(Build.SourcesDirectory)/terraform'
+              artifactName: 'terraform-plan'
+              publishLocation: 'Container'
+
+  - stage: ApplyTerraform
+    displayName: Terraform Apply
+    dependsOn: PlanTerraform
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: TerraformApply
+        displayName: Apply Infrastructure Changes
+        environment: 'infra-prod'
+        pool:
+          vmImage: 'ubuntu-latest'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: DownloadBuildArtifacts@0
+                  displayName: Download Terraform Plan
+                  inputs:
+                    artifactName: 'terraform-plan'
+                    downloadPath: '$(Pipeline.Workspace)'
+
+                - task: TerraformInstaller@0
+                  displayName: Install Terraform
+                  inputs:
+                    terraformVersion: '1.5.0'
+
+                - script: |
+                    cd $(Pipeline.Workspace)/terraform
+                    terraform init \
+                      -backend-config="storage_account_name=$(tfStorageAccount)" \
+                      -backend-config="container_name=$(tfStateContainer)" \
+                      -backend-config="key=petclinic-$(environment).tfstate" \
+                      -backend-config="resource_group_name=$(resourceGroupName)"
+                  displayName: Terraform Init
+
+                - script: |
+                    cd $(Pipeline.Workspace)/terraform
+                    terraform apply -auto-approve tfplan
+                  displayName: Terraform Apply
+
+  - stage: DeployWithBicep
+    displayName: Deploy Infrastructure with Bicep
+    dependsOn: ValidateBicep
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: BicepDeploy
+        displayName: Deploy Bicep Templates
+        environment: 'infra-prod'
+        pool:
+          vmImage: 'ubuntu-latest'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: AzureResourceManagerTemplateDeployment@3
+                  displayName: Deploy Bicep Infrastructure
+                  inputs:
+                    deploymentScope: 'Resource Group'
+                    azureResourceManagerConnection: '$(azureSubscription)'
+                    subscriptionId: '$(subscriptionId)'
+                    action: 'Create Update'
+                    resourceGroupName: '$(resourceGroupName)'
+                    location: '$(location)'
+                    templateLocation: 'Bicep file'
+                    csmFile: '$(Build.SourcesDirectory)/bicep/main.bicep'
+                    csmParametersFile: '$(Build.SourcesDirectory)/bicep/parameters.json'
+                    deploymentMode: 'Incremental'
+                    deploymentOutputs: 'deploymentOutputs'
+
+                - script: |
+                    echo "Infrastructure deployment outputs:"
+                    echo '$(deploymentOutputs)' | jq .
+                  displayName: Display Deployment Outputs
+
+  - stage: ValidationAndTest
+    displayName: Validate Deployed Infrastructure
+    dependsOn:
+      - DeployWithBicep
+      - ApplyTerraform
+    condition: succeeded()
+    jobs:
+      - job: ValidateInfra
+        displayName: Run Infrastructure Tests
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+
+          - task: AzureCLI@2
+            displayName: Validate Azure Resources
+            inputs:
+              azureSubscription: '$(azureSubscription)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "Validating deployed resources..."
+                
+                # Check ACR
+                echo "Checking Azure Container Registry..."
+                az acr list --resource-group $(resourceGroupName) --output table
+                
+                # Check App Service
+                echo "Checking App Service..."
+                az appservice plan list --resource-group $(resourceGroupName) --output table
+                
+                # Check Key Vault
+                echo "Checking Key Vault..."
+                az keyvault list --resource-group $(resourceGroupName) --output table
+                
+                # Check Log Analytics
+                echo "Checking Log Analytics..."
+                az monitor log-analytics workspace list --resource-group $(resourceGroupName) --output table
+
+          - task: AzureCLI@2
+            displayName: Run Resource Health Checks
+            inputs:
+              azureSubscription: '$(azureSubscription)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "Running health checks on deployed resources..."
+                
+                # Get ACR login server
+                ACR_NAME=$(az acr list --resource-group $(resourceGroupName) --query '[0].name' -o tsv)
+                ACR_SERVER=$(az acr list --resource-group $(resourceGroupName) --query '[0].loginServer' -o tsv)
+                echo "ACR Server: $ACR_SERVER"
+                
+                # Get App Service hostname
+                APP_NAME=$(az appservice list --resource-group $(resourceGroupName) --query '[0].name' -o tsv)
+                APP_HOSTNAME=$(az appservice list --resource-group $(resourceGroupName) --query '[0].defaultHostName' -o tsv)
+                echo "App Service: $APP_HOSTNAME"

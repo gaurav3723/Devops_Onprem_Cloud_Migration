@@ -1,0 +1,237 @@
+name: Deploy Infrastructure
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'terraform/**'
+      - 'bicep/**'
+      - '.github/workflows/deploy-infra.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'terraform/**'
+      - 'bicep/**'
+  workflow_dispatch:
+
+env:
+  AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+  AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+  RESOURCE_GROUP: rg-petclinic-migration
+  LOCATION: eastus
+  ENVIRONMENT: dev
+
+jobs:
+  validate-bicep:
+    runs-on: ubuntu-latest
+    name: Validate Bicep Templates
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Azure CLI
+        uses: azure/setup-azure-cli@v1
+
+      - name: Login to Azure
+        uses: azure/login@v1
+        with:
+          creds: |
+            {
+              "clientId": "${{ env.AZURE_CLIENT_ID }}",
+              "clientSecret": "${{ env.AZURE_CLIENT_SECRET }}",
+              "subscriptionId": "${{ env.AZURE_SUBSCRIPTION_ID }}",
+              "tenantId": "${{ env.AZURE_TENANT_ID }}"
+            }
+
+      - name: Validate Bicep template
+        run: |
+          az bicep build --file bicep/main.bicep
+          echo "Bicep validation completed successfully"
+
+      - name: Run Bicep linting
+        run: |
+          find bicep -name '*.bicep' -exec az bicep build --file {} \;
+
+  validate-terraform:
+    runs-on: ubuntu-latest
+    name: Validate Terraform Configuration
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: 1.5.0
+
+      - name: Terraform Format Check
+        run: terraform -chdir=terraform fmt -check
+
+      - name: Terraform Init
+        run: terraform -chdir=terraform init -backend=false
+
+      - name: Terraform Validate
+        run: terraform -chdir=terraform validate
+
+  plan-terraform:
+    runs-on: ubuntu-latest
+    name: Terraform Plan
+    needs: validate-terraform
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: 1.5.0
+
+      - name: Login to Azure
+        uses: azure/login@v1
+        with:
+          creds: |
+            {
+              "clientId": "${{ env.AZURE_CLIENT_ID }}",
+              "clientSecret": "${{ env.AZURE_CLIENT_SECRET }}",
+              "subscriptionId": "${{ env.AZURE_SUBSCRIPTION_ID }}",
+              "tenantId": "${{ env.AZURE_TENANT_ID }}"
+            }
+
+      - name: Create Storage Account for State
+        run: |
+          az storage account create \
+            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --name tfstate${{ env.ENVIRONMENT }} \
+            --sku Standard_LRS || true
+          
+          az storage container create \
+            --account-name tfstate${{ env.ENVIRONMENT }} \
+            --name tfstate \
+            --auth-mode login || true
+
+      - name: Terraform Init
+        run: |
+          terraform -chdir=terraform init \
+            -backend-config="storage_account_name=tfstate${{ env.ENVIRONMENT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=petclinic-${{ env.ENVIRONMENT }}.tfstate" \
+            -backend-config="resource_group_name=${{ env.RESOURCE_GROUP }}"
+
+      - name: Terraform Plan
+        run: |
+          terraform -chdir=terraform plan \
+            -var-file=terraform.tfvars \
+            -var environment=${{ env.ENVIRONMENT }} \
+            -var location=${{ env.LOCATION }} \
+            -out=tfplan
+
+      - name: Upload Plan Artifact
+        uses: actions/upload-artifact@v3
+        with:
+          name: terraform-plan
+          path: terraform/tfplan
+
+  apply-terraform:
+    runs-on: ubuntu-latest
+    name: Terraform Apply
+    needs: validate-terraform
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: 1.5.0
+
+      - name: Login to Azure
+        uses: azure/login@v1
+        with:
+          creds: |
+            {
+              "clientId": "${{ env.AZURE_CLIENT_ID }}",
+              "clientSecret": "${{ env.AZURE_CLIENT_SECRET }}",
+              "subscriptionId": "${{ env.AZURE_SUBSCRIPTION_ID }}",
+              "tenantId": "${{ env.AZURE_TENANT_ID }}"
+            }
+
+      - name: Terraform Init
+        run: |
+          terraform -chdir=terraform init \
+            -backend-config="storage_account_name=tfstate${{ env.ENVIRONMENT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=petclinic-${{ env.ENVIRONMENT }}.tfstate" \
+            -backend-config="resource_group_name=${{ env.RESOURCE_GROUP }}"
+
+      - name: Terraform Apply
+        run: |
+          terraform -chdir=terraform apply -auto-approve \
+            -var-file=terraform.tfvars \
+            -var environment=${{ env.ENVIRONMENT }} \
+            -var location=${{ env.LOCATION }}
+
+  deploy-bicep:
+    runs-on: ubuntu-latest
+    name: Deploy Bicep Infrastructure
+    needs: validate-bicep
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Login to Azure
+        uses: azure/login@v1
+        with:
+          creds: |
+            {
+              "clientId": "${{ env.AZURE_CLIENT_ID }}",
+              "clientSecret": "${{ env.AZURE_CLIENT_SECRET }}",
+              "subscriptionId": "${{ env.AZURE_SUBSCRIPTION_ID }}",
+              "tenantId": "${{ env.AZURE_TENANT_ID }}"
+            }
+
+      - name: Deploy Bicep Template
+        uses: azure/arm-deploy@v1
+        with:
+          scope: resourcegroup
+          subscriptionId: ${{ env.AZURE_SUBSCRIPTION_ID }}
+          resourceGroupName: ${{ env.RESOURCE_GROUP }}
+          template: bicep/main.bicep
+          parameters: bicep/parameters.json environment=${{ env.ENVIRONMENT }} location=${{ env.LOCATION }}
+
+  validate-deployment:
+    runs-on: ubuntu-latest
+    name: Validate Infrastructure Deployment
+    needs: [ apply-terraform, deploy-bicep ]
+    if: success()
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Login to Azure
+        uses: azure/login@v1
+        with:
+          creds: |
+            {
+              "clientId": "${{ env.AZURE_CLIENT_ID }}",
+              "clientSecret": "${{ env.AZURE_CLIENT_SECRET }}",
+              "subscriptionId": "${{ env.AZURE_SUBSCRIPTION_ID }}",
+              "tenantId": "${{ env.AZURE_TENANT_ID }}"
+            }
+
+      - name: Validate Deployed Resources
+        run: |
+          echo "Validating deployed resources..."
+          
+          echo "Checking Azure Container Registry..."
+          az acr list --resource-group ${{ env.RESOURCE_GROUP }} --output table
+          
+          echo "Checking App Service..."
+          az appservice plan list --resource-group ${{ env.RESOURCE_GROUP }} --output table
+          
+          echo "Checking Key Vault..."
+          az keyvault list --resource-group ${{ env.RESOURCE_GROUP }} --output table
