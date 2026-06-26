@@ -1,0 +1,12 @@
+steps:
+  - task: AzureCLI@2
+    displayName: Deploy to Container Apps
+    inputs:
+      azureSubscription: '$(azureSubscription)'
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        az containerapp up --resource-group $(resourceGroup) --name spring-petclinic \
+          --image $(azureContainerRegistry)/spring-petclinic:$(Build.BuildId) \
+          --environment $(containerAppsEnv) \
+          --ingress external --target-port 8080

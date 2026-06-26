@@ -1,0 +1,23 @@
+steps:
+  - task: AzureCLI@2
+    displayName: Validate Bicep template
+    inputs:
+      azureSubscription: '$(azureSubscription)'
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        az bicep build --file $(Build.SourcesDirectory)/bicep/main.bicep
+
+  - task: AzureResourceManagerTemplateDeployment@3
+    displayName: Deploy infrastructure
+    inputs:
+      deploymentScope: 'Resource Group'
+      azureResourceManagerConnection: '$(azureSubscription)'
+      subscriptionId: '$(subscriptionId)'
+      action: 'Create Update'
+      resourceGroupName: '$(resourceGroupName)'
+      location: '$(location)'
+      templateLocation: 'Bicep file'
+      csmFile: '$(Build.SourcesDirectory)/bicep/main.bicep'
+      csmParametersFile: '$(Build.SourcesDirectory)/bicep/parameters.json'
+      deploymentMode: 'Incremental'

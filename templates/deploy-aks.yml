@@ -1,0 +1,11 @@
+steps:
+  - task: KubernetesManifest@0
+    displayName: Deploy to AKS
+    inputs:
+      action: 'deploy'
+      kubernetesServiceConnection: '$(aksServiceConnection)'
+      namespace: 'default'
+      manifests: |
+        $(Build.SourcesDirectory)/k8s/deployment.yaml
+        $(Build.SourcesDirectory)/k8s/service.yaml
+        $(Build.SourcesDirectory)/k8s/ingress.yaml
