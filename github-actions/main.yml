@@ -1,0 +1,30 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Build package
+        run: mvn -B -DskipTests clean package
+
+      - name: Build Docker image
+        run: |
+          docker build -t spring-petclinic:${{ github.sha }} .
+
+      - name: Push image to ACR
+        run: echo "Push to ACR placeholder"

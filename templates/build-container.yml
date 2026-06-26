@@ -1,0 +1,22 @@
+steps:
+  - task: UseDotNet@2
+    displayName: Install .NET SDK (if needed)
+    inputs:
+      packageType: 'sdk'
+      version: '7.x'
+
+  - script: |
+      echo Building Spring PetClinic
+      mvn -B -DskipTests clean package
+    displayName: Build Java application
+
+  - task: Docker@2
+    displayName: Build Docker image
+    inputs:
+      command: build
+      containerRegistry: '$(azureSubscription)'
+      repository: '$(imageName)'
+      Dockerfile: '$(Build.SourcesDirectory)/Dockerfile'
+      tags: |
+        $(Build.BuildId)
+        $(Build.SourceVersion)

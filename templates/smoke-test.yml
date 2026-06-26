@@ -1,0 +1,5 @@
+steps:
+  - script: |
+      echo Running smoke tests against deployed application
+      curl -f https://$(webAppHost)/health
+    displayName: Smoke test application endpoint

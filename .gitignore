@@ -1,0 +1,13 @@
+# Build artifacts
+target/
+
+# Docker
+**/docker-compose.override.yml
+**/docker-compose.*.env
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Editor files
+.vscode/

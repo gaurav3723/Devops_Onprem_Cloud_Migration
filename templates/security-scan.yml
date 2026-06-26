@@ -1,0 +1,9 @@
+steps:
+  - script: |
+      echo "Running Trivy container scan"
+      docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest image --severity CRITICAL,HIGH $(azureContainerRegistry)/$(imageName):$(Build.BuildId)
+    displayName: Run vulnerability scan
+
+  - script: |
+      echo "Security scan complete"
+    displayName: Publish scan result placeholder

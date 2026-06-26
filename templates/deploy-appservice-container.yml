@@ -1,0 +1,9 @@
+steps:
+  - task: AzureWebAppContainer@1
+    displayName: Deploy to Azure App Service for Containers
+    inputs:
+      azureSubscription: '$(azureSubscription)'
+      appName: '$(webAppName)'
+      containers: |
+        $(azureContainerRegistry)/$(imageName):$(Build.BuildId)
+      configurationStrings: '-WEBSITES_PORT 8080'
