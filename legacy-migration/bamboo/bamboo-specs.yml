@@ -1,0 +1,59 @@
+version: 2
+
+variables:
+  MAVEN_OPTS: '-Xmx512m'
+  ARTIFACT_REPO: 'nexus.example.com:8081/nexus/content/repositories'
+
+stages:
+  - Build
+  - Test
+  - Package
+  - Deploy
+
+Build Stage:
+  stage: Build
+  tasks:
+    - script: |
+        echo "Building Spring PetClinic"
+        mvn clean package -DskipTests
+    - artifact:
+        name: 'JAR Artifact'
+        required: true
+        location: target/*.jar
+
+Test Stage:
+  stage: Test
+  tasks:
+    - script: |
+        echo "Running unit tests"
+        mvn test
+    - junit:
+        results: target/surefire-reports/**/*.xml
+
+Package Stage:
+  stage: Package
+  tasks:
+    - script: |
+        echo "Building Docker image"
+        docker build -t spring-petclinic:${bamboo.build.number} .
+    - script: |
+        echo "Pushing to registry"
+        docker push nexus.example.com:5000/spring-petclinic:${bamboo.build.number}
+
+Deploy to Dev:
+  stage: Deploy
+  deployment: Dev
+  tasks:
+    - script: |
+        ssh devops@dev.example.com << 'EOF'
+        cd /opt/petclinic
+        docker pull nexus.example.com:5000/spring-petclinic:${bamboo.build.number}
+        docker stop petclinic || true
+        docker run -d --name petclinic -p 8080:8080 \
+          -e SPRING_PROFILES_ACTIVE=prod \
+          nexus.example.com:5000/spring-petclinic:${bamboo.build.number}
+EOF
+  final-tasks:
+    - script: |
+        echo "Deployment stage completed"
+  manual-stage: true

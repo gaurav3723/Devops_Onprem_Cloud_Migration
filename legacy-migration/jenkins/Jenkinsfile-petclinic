@@ -1,0 +1,132 @@
+pipeline {
+    agent any
+
+    environment {
+        MAVEN_OPTS = '-Xmx512m'
+        ARTIFACT_REPO = 'nexus.example.com:8081/nexus/content/repositories'
+    }
+
+    parameters {
+        string(name: 'BUILD_VERSION', defaultValue: '1.0.0', description: 'Build version')
+        choice(name: 'ENVIRONMENT', choices: ['dev', 'staging', 'prod'], description: 'Deploy environment')
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout([
+                    $class: 'GitSCM',
+                    branches: [[name: '*/main']],
+                    userRemoteConfigs: [[url: 'https://github.com/spring-projects/spring-petclinic.git']]
+                ])
+            }
+        }
+
+        stage('Build') {
+            steps {
+                script {
+                    echo "Building Spring PetClinic v${params.BUILD_VERSION}"
+                    sh 'mvn clean package -DskipTests -Drevision=${BUILD_VERSION}'
+                }
+            }
+        }
+
+        stage('Test') {
+            steps {
+                script {
+                    echo "Running unit tests"
+                    sh 'mvn test'
+                }
+            }
+            post {
+                always {
+                    junit 'target/surefire-reports/**/*.xml'
+                }
+            }
+        }
+
+        stage('Artifact') {
+            steps {
+                script {
+                    echo "Publishing artifact to Nexus"
+                    sh '''
+                        mvn deploy:deploy-file \
+                            -Durl=${ARTIFACT_REPO}/releases \
+                            -DrepositoryId=nexus \
+                            -Dfile=target/spring-petclinic-${BUILD_VERSION}.jar \
+                            -DgroupId=com.example \
+                            -DartifactId=spring-petclinic \
+                            -Dversion=${BUILD_VERSION}
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy to Dev') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    echo "Deploying to dev environment"
+                    sh '''
+                        ssh -i ~/.ssh/deploy_key devops@dev.example.com << EOF
+                        cd /opt/petclinic
+                        docker pull ${ARTIFACT_REPO}/spring-petclinic:${BUILD_VERSION}
+                        docker stop petclinic || true
+                        docker run -d --name petclinic -p 8080:8080 \\
+                            -e SPRING_PROFILES_ACTIVE=prod \\
+                            ${ARTIFACT_REPO}/spring-petclinic:${BUILD_VERSION}
+EOF
+                    '''
+                }
+            }
+        }
+
+        stage('Approval for Prod') {
+            when {
+                branch 'main'
+            }
+            steps {
+                input 'Approve deployment to production?'
+            }
+        }
+
+        stage('Deploy to Prod') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    echo "Deploying to production"
+                    sh '''
+                        ssh -i ~/.ssh/deploy_key devops@prod.example.com << EOF
+                        cd /opt/petclinic
+                        docker pull ${ARTIFACT_REPO}/spring-petclinic:${BUILD_VERSION}
+                        docker stop petclinic || true
+                        docker run -d --name petclinic -p 8080:8080 \\
+                            -e SPRING_PROFILES_ACTIVE=prod \\
+                            ${ARTIFACT_REPO}/spring-petclinic:${BUILD_VERSION}
+EOF
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            cleanWs()
+        }
+        failure {
+            mail to: 'devops@example.com',
+                 subject: "Jenkins Pipeline Failed: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                 body: "Pipeline failed. Build log: ${env.BUILD_URL}console"
+        }
+        success {
+            mail to: 'devops@example.com',
+                 subject: "Jenkins Pipeline Success: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                 body: "Build completed successfully. Artifact: spring-petclinic-${params.BUILD_VERSION}"
+        }
+    }
+}

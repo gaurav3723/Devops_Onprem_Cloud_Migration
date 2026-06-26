@@ -1,0 +1,109 @@
+stages:
+  - build
+  - test
+  - package
+  - deploy
+
+variables:
+  MAVEN_OPTS: "-Xmx512m"
+  REGISTRY: "nexus.example.com:5000"
+  IMAGE_NAME: "spring-petclinic"
+
+build:
+  stage: build
+  image: maven:3.9-eclipse-temurin-17
+  script:
+    - echo "Building Spring PetClinic"
+    - mvn clean package -DskipTests
+  artifacts:
+    paths:
+      - target/*.jar
+    expire_in: 1 week
+  only:
+    - main
+    - /^feature\/.*$/
+
+test:
+  stage: test
+  image: maven:3.9-eclipse-temurin-17
+  script:
+    - echo "Running unit tests"
+    - mvn test
+  artifacts:
+    reports:
+      junit: target/surefire-reports/**/*.xml
+  only:
+    - main
+    - /^feature\/.*$/
+
+package:
+  stage: package
+  image: docker:latest
+  services:
+    - docker:dind
+  script:
+    - echo "Building Docker image"
+    - docker build -t ${REGISTRY}/${IMAGE_NAME}:${CI_PIPELINE_ID} .
+    - docker push ${REGISTRY}/${IMAGE_NAME}:${CI_PIPELINE_ID}
+  only:
+    - main
+
+deploy_dev:
+  stage: deploy
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache openssh
+  script:
+    - echo "Deploying to dev environment"
+    - |
+      ssh -i $SSH_PRIVATE_KEY devops@dev.example.com << EOF
+      cd /opt/petclinic
+      docker pull ${REGISTRY}/${IMAGE_NAME}:${CI_PIPELINE_ID}
+      docker stop petclinic || true
+      docker run -d --name petclinic -p 8080:8080 \
+        -e SPRING_PROFILES_ACTIVE=prod \
+        ${REGISTRY}/${IMAGE_NAME}:${CI_PIPELINE_ID}
+EOF
+  only:
+    - main
+  when: manual
+
+deploy_prod:
+  stage: deploy
+  image: alpine:latest
+  environment:
+    name: production
+    url: https://petclinic.example.com
+  before_script:
+    - apk add --no-cache openssh
+  script:
+    - echo "Deploying to production"
+    - |
+      ssh -i $SSH_PRIVATE_KEY devops@prod.example.com << EOF
+      cd /opt/petclinic
+      docker pull ${REGISTRY}/${IMAGE_NAME}:${CI_PIPELINE_ID}
+      docker stop petclinic || true
+      docker run -d --name petclinic -p 8080:8080 \
+        -e SPRING_PROFILES_ACTIVE=prod \
+        ${REGISTRY}/${IMAGE_NAME}:${CI_PIPELINE_ID}
+EOF
+  only:
+    - main
+  when: manual
+
+rollback_prod:
+  stage: deploy
+  image: alpine:latest
+  script:
+    - echo "Rolling back production deployment"
+    - |
+      ssh -i $SSH_PRIVATE_KEY devops@prod.example.com << EOF
+      cd /opt/petclinic
+      docker stop petclinic || true
+      docker run -d --name petclinic -p 8080:8080 \
+        -e SPRING_PROFILES_ACTIVE=prod \
+        ${REGISTRY}/${IMAGE_NAME}:latest-stable
+EOF
+  only:
+    - main
+  when: manual
